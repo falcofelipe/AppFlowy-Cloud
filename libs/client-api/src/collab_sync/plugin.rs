@@ -11,6 +11,7 @@ use collab::core::collab_state::SyncState;
 use collab::core::origin::CollabOrigin;
 use collab::preclude::{Collab, CollabPlugin};
 use futures_util::SinkExt;
+use tokio::sync::broadcast::error::RecvError;
 use tokio_retry::strategy::FixedInterval;
 use tokio_retry::{Action, Condition, RetryIf};
 use tokio_stream::StreamExt;
@@ -80,7 +81,13 @@ where
     let mut sync_state_stream = sync_queue.subscribe_sync_state();
     let sync_state_collab = collab.clone();
     tokio::spawn(async move {
-      while let Ok(sink_state) = sync_state_stream.recv().await {
+      loop {
+        let sink_state = match sync_state_stream.recv().await {
+          Ok(sink_state) => sink_state,
+          // Falling behind only skips old states. The newest ones are still in the channel.
+          Err(RecvError::Lagged(_)) => continue,
+          Err(RecvError::Closed) => break,
+        };
         if let Some(collab) = sync_state_collab.upgrade() {
           let sync_state = match sink_state {
             CollabSyncState::Syncing => SyncState::Syncing,

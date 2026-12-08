@@ -250,6 +250,8 @@ where
       let ack_code = ack.get_code();
       // if the server can not apply the update, we start the init sync.
       if ack_code == AckCode::CannotApplyUpdate {
+        // The init sync keeps unacked changes queued. Drop the rejected one, or it is sent forever.
+        sink.discard(ack.msg_id);
         return Err(SyncError::CannotApplyUpdate);
       }
 

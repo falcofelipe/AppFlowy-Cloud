@@ -12,10 +12,12 @@ use futures_util::SinkExt;
 use tokio::sync::{broadcast, watch};
 use tokio::time::{interval, sleep};
 use tracing::{error, trace, warn};
+use yrs::updates::decoder::DecoderV1;
 
 use crate::collab_sync::collab_stream::SeqNumCounter;
 use crate::collab_sync::{SinkConfig, SyncError, SyncObject};
 use collab_rt_entity::{ClientCollabMessage, MsgId, ServerCollabMessage, SinkMessage};
+use collab_rt_protocol::{Message, MessageReader, SyncMessage};
 
 pub(crate) const SEND_INTERVAL: Duration = Duration::from_secs(8);
 pub const COLLAB_SINK_DELAY_MILLIS: u64 = 500;
@@ -139,13 +141,19 @@ where
       .send(SinkSignal::ProcessAfterMillis(COLLAB_SINK_DELAY_MILLIS));
   }
 
-  /// When queue the init message, the sink will clear all the pending messages and send the init
-  /// message immediately.
+  /// Queues the init sync ahead of everything else and sends it immediately.
+  ///
+  /// Unacked messages that carry document changes stay queued and are sent again after the init
+  /// sync. The init sync only exchanges state vectors, which do not record deletions, so it cannot
+  /// recover a change that is dropped here. Applying a change twice is harmless.
   pub fn queue_init_sync(&self, f: impl FnOnce(MsgId) -> ClientCollabMessage) {
     let _ = self.sync_state_tx.send(CollabSyncState::Syncing);
-    self.clear();
+    self
+      .message_queue
+      .lock()
+      .retain(|item| carries_document_changes(item.message()));
+    self.sending_messages.lock().clear();
 
-    // When the client is connected, remove all pending messages and send the init message.
     let mut msg_queue = self.message_queue.lock();
     let msg_id = self.state.id_counter.next();
     let init_sync = f(msg_id);
@@ -174,6 +182,15 @@ where
   pub fn clear(&self) {
     self.message_queue.lock().clear();
     self.sending_messages.lock().clear();
+  }
+
+  /// Removes one message, so that it is not sent again.
+  pub(crate) fn discard(&self, msg_id: MsgId) {
+    self
+      .message_queue
+      .lock()
+      .retain(|item| item.msg_id() != msg_id);
+    self.sending_messages.lock().remove(&msg_id);
   }
 
   pub fn pause(&self) {
@@ -369,7 +386,11 @@ where
             && last.message().payload_size() < self.config.maximum_payload_size
             && last.mergeable()
             && next.mergeable()
-            && last.merge(&next, &self.config.maximum_payload_size).is_ok();
+            // `Ok(false)` means nothing was merged, so `next` has to stay in the queue.
+            && matches!(
+              last.merge(&next, &self.config.maximum_payload_size),
+              Ok(true)
+            );
           if can_merge {
             merged_ids
               .entry(last.msg_id())
@@ -401,6 +422,22 @@ where
   pub(crate) fn notify_next(&self) {
     let _ = self.notifier.send(SinkSignal::Proceed);
   }
+}
+
+/// Whether the message holds document changes, as opposed to a state vector or awareness.
+fn carries_document_changes(message: &ClientCollabMessage) -> bool {
+  if !message.is_update_sync() && !message.is_server_init_sync() {
+    return false;
+  }
+  let mut decoder = DecoderV1::from(message.payload().as_ref());
+  MessageReader::new(&mut decoder).any(|decoded| {
+    matches!(
+      decoded,
+      Ok(Message::Sync(
+        SyncMessage::Update(_) | SyncMessage::SyncStep2(_)
+      ))
+    )
+  })
 }
 
 fn get_next_batch_item(
